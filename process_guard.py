@@ -20,6 +20,13 @@ except ImportError:
     print("Error: psutil library required. Install with: pip install -r requirements.txt")
     sys.exit(1)
 
+try:
+    import urllib.request
+    import urllib.error
+    URL_LIB_AVAILABLE = True
+except ImportError:
+    URL_LIB_AVAILABLE = False
+
 
 class ProcessGuard:
     def __init__(self, config_path=None):
@@ -70,7 +77,107 @@ class ProcessGuard:
                 continue
         return matching
 
-    def is_process_healthy(self, proc):
+    def check_http_health(self, url, timeout=5, expected_status=200):
+        if not URL_LIB_AVAILABLE:
+            self.log(f"URL library not available for HTTP health check: {url}", "WARN")
+            return False
+        try:
+            req = urllib.request.Request(url, method="GET")
+            req.add_header("User-Agent", "process-guard-util/1.0")
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                if response.status == expected_status:
+                    return True
+                self.log(f"HTTP check failed for {url}: status {response.status} (expected {expected_status})", "WARN")
+                return False
+        except urllib.error.HTTPError as e:
+            self.log(f"HTTP check failed for {url}: {e.code} {e.reason}", "WARN")
+            return False
+        except urllib.error.URLError as e:
+            self.log(f"HTTP check failed for {url}: {e.reason}", "WARN")
+            return False
+        except Exception as e:
+            self.log(f"HTTP check failed for {url}: {e}", "WARN")
+            return False
+
+    def check_command_health(self, command, timeout=10):
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                timeout=timeout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if result.returncode == 0:
+                return True
+            self.log(f"Command health check failed: {command} (exit code: {result.returncode})", "WARN")
+            return False
+        except subprocess.TimeoutExpired:
+            self.log(f"Command health check timed out: {command}", "WARN")
+            return False
+        except Exception as e:
+            self.log(f"Command health check failed: {command} ({e})", "WARN")
+            return False
+
+    def check_file_health(self, path, max_age=None, exists=True):
+        try:
+            file_path = Path(path)
+            if exists:
+                if not file_path.exists():
+                    self.log(f"File health check failed: {path} does not exist", "WARN")
+                    return False
+                if max_age is not None:
+                    mtime = file_path.stat().st_mtime
+                    age = time.time() - mtime
+                    if age > max_age:
+                        self.log(f"File health check failed: {path} is stale (age: {age:.0f}s, max: {max_age}s)", "WARN")
+                        return False
+                return True
+            else:
+                if file_path.exists():
+                    self.log(f"File health check failed: {path} should not exist", "WARN")
+                    return False
+                return True
+        except Exception as e:
+            self.log(f"File health check failed: {path} ({e})", "WARN")
+            return False
+
+    def run_custom_health_checks(self, name, checks):
+        if not checks:
+            return True
+        for check in checks:
+            check_type = check.get("type")
+            if check_type == "http":
+                url = check.get("url")
+                if not url:
+                    self.log(f"HTTP health check missing 'url' for {name}", "ERROR")
+                    return False
+                timeout = check.get("timeout", 5)
+                expected_status = check.get("expected_status", 200)
+                if not self.check_http_health(url, timeout, expected_status):
+                    return False
+            elif check_type == "command":
+                command = check.get("command")
+                if not command:
+                    self.log(f"Command health check missing 'command' for {name}", "ERROR")
+                    return False
+                timeout = check.get("timeout", 10)
+                if not self.check_command_health(command, timeout):
+                    return False
+            elif check_type == "file":
+                path = check.get("path")
+                if not path:
+                    self.log(f"File health check missing 'path' for {name}", "ERROR")
+                    return False
+                max_age = check.get("max_age")
+                file_exists = check.get("exists", True)
+                if not self.check_file_health(path, max_age, file_exists):
+                    return False
+            else:
+                self.log(f"Unknown health check type '{check_type}' for {name}", "WARN")
+        return True
+
+    def is_process_healthy(self, proc, name, process_config):
         try:
             if not proc.is_running():
                 return False
@@ -82,6 +189,10 @@ class ProcessGuard:
             if cpu_percent > 99.9 and mem_percent > 90:
                 self.log(f"Process {proc.pid} appears stuck (CPU: {cpu_percent}%, MEM: {mem_percent}%)", "WARN")
                 return False
+            custom_checks = process_config.get("health_checks", [])
+            if custom_checks:
+                if not self.run_custom_health_checks(name, custom_checks):
+                    return False
             return True
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return False
@@ -144,7 +255,9 @@ class ProcessGuard:
                         else:
                             self.log(f"Giving up on {name} - too many restarts", "ERROR")
                     else:
-                        healthy_count = sum(1 for p in running if self.is_process_healthy(p))
+                        healthy_count = sum(
+                            1 for p in running if self.is_process_healthy(p, name, config)
+                        )
                         if healthy_count < len(running):
                             self.log(f"Some instances of '{name}' unhealthy", "WARN")
                 time.sleep(5)
@@ -181,11 +294,14 @@ class ProcessGuard:
                 status = "RUNNING" if running else "NOT RUNNING"
                 count = len(running)
                 pids = ", ".join(str(p.pid) for p in running) if running else "N/A"
+                health_checks = cfg.get("health_checks", [])
+                checks_info = "None" if not health_checks else f"{len(health_checks)} custom"
                 print(f"  {name}:")
                 print(f"    Status: {status}")
                 print(f"    Instances: {count}")
                 print(f"    PIDs: {pids}")
                 print(f"    Command: {cfg.get('command', 'N/A')}")
+                print(f"    Health checks: {checks_info}")
                 print()
         except Exception as e:
             print(f"Error reading config: {e}")
@@ -218,6 +334,14 @@ def create_default_config():
                 "command": "python3 -m http.server 8080",
                 "cwd": ".",
                 "name_match": "http.server",
+                "health_checks": [
+                    {
+                        "type": "http",
+                        "url": "http://localhost:8080/",
+                        "timeout": 5,
+                        "expected_status": 200,
+                    }
+                ],
             }
         },
         "max_restarts": 5,
