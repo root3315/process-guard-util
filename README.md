@@ -76,7 +76,9 @@ Checks if an HTTP endpoint returns the expected status code.
   "type": "http",
   "url": "http://localhost:8080/health",
   "timeout": 5,
-  "expected_status": 200
+  "expected_status": 200,
+  "retries": 3,
+  "retry_delay": 1
 }
 ```
 
@@ -86,6 +88,8 @@ Checks if an HTTP endpoint returns the expected status code.
 | `url` | URL to check | - |
 | `timeout` | Request timeout in seconds | `5` |
 | `expected_status` | Expected HTTP status code | `200` |
+| `retries` | Number of retry attempts | `3` |
+| `retry_delay` | Delay between retries in seconds | `1` |
 
 #### Command Health Check
 
@@ -95,7 +99,9 @@ Runs a shell command and checks if it exits with code 0.
 {
   "type": "command",
   "command": "pgrep -f myapp",
-  "timeout": 10
+  "timeout": 10,
+  "retries": 3,
+  "retry_delay": 1
 }
 ```
 
@@ -104,6 +110,8 @@ Runs a shell command and checks if it exits with code 0.
 | `type` | Must be `"command"` | - |
 | `command` | Shell command to run | - |
 | `timeout` | Command timeout in seconds | `10` |
+| `retries` | Number of retry attempts | `3` |
+| `retry_delay` | Delay between retries in seconds | `1` |
 
 #### File Health Check
 
@@ -114,7 +122,9 @@ Checks if a file exists and optionally if it's been modified recently.
   "type": "file",
   "path": "/var/run/myapp.pid",
   "max_age": 60,
-  "exists": true
+  "exists": true,
+  "retries": 3,
+  "retry_delay": 1
 }
 ```
 
@@ -124,6 +134,8 @@ Checks if a file exists and optionally if it's been modified recently.
 | `path` | Path to the file | - |
 | `max_age` | Max age in seconds (optional) | - |
 | `exists` | Whether file should exist | `true` |
+| `retries` | Number of retry attempts | `3` |
+| `retry_delay` | Delay between retries in seconds | `1` |
 
 ## CLI Usage
 
