@@ -77,76 +77,119 @@ class ProcessGuard:
                 continue
         return matching
 
-    def check_http_health(self, url, timeout=5, expected_status=200):
+    def check_http_health(self, url, timeout=5, expected_status=200, retries=3, delay=1):
         if not URL_LIB_AVAILABLE:
             self.log(f"URL library not available for HTTP health check: {url}", "WARN")
             return False
-        try:
-            req = urllib.request.Request(url, method="GET")
-            req.add_header("User-Agent", "process-guard-util/1.0")
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                if response.status == expected_status:
+        
+        last_error = None
+        for attempt in range(retries):
+            try:
+                req = urllib.request.Request(url, method="GET")
+                req.add_header("User-Agent", "process-guard-util/1.0")
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    if response.status == expected_status:
+                        if attempt > 0:
+                            self.log(f"HTTP check recovered for {url} after {attempt + 1} attempts", "INFO")
+                        return True
+                    self.log(f"HTTP check failed for {url}: status {response.status} (expected {expected_status})", "WARN")
+                    last_error = f"status {response.status}"
+            except urllib.error.HTTPError as e:
+                last_error = f"{e.code} {e.reason}"
+                self.log(f"HTTP check failed for {url} (attempt {attempt + 1}/{retries}): {e.code} {e.reason}", "WARN")
+            except urllib.error.URLError as e:
+                last_error = e.reason
+                self.log(f"HTTP check failed for {url} (attempt {attempt + 1}/{retries}): {e.reason}", "WARN")
+            except Exception as e:
+                last_error = str(e)
+                self.log(f"HTTP check failed for {url} (attempt {attempt + 1}/{retries}): {e}", "WARN")
+            
+            if attempt < retries - 1:
+                time.sleep(delay)
+        
+        self.log(f"HTTP check failed for {url} after {retries} attempts: {last_error}", "WARN")
+        return False
+
+    def check_command_health(self, command, timeout=10, retries=3, delay=1):
+        last_error = None
+        for attempt in range(retries):
+            try:
+                result = subprocess.run(
+                    command,
+                    shell=True,
+                    timeout=timeout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if result.returncode == 0:
+                    if attempt > 0:
+                        self.log(f"Command health check recovered: {command} after {attempt + 1} attempts", "INFO")
                     return True
-                self.log(f"HTTP check failed for {url}: status {response.status} (expected {expected_status})", "WARN")
-                return False
-        except urllib.error.HTTPError as e:
-            self.log(f"HTTP check failed for {url}: {e.code} {e.reason}", "WARN")
-            return False
-        except urllib.error.URLError as e:
-            self.log(f"HTTP check failed for {url}: {e.reason}", "WARN")
-            return False
-        except Exception as e:
-            self.log(f"HTTP check failed for {url}: {e}", "WARN")
-            return False
+                last_error = f"exit code: {result.returncode}"
+                self.log(f"Command health check failed (attempt {attempt + 1}/{retries}): {command} (exit code: {result.returncode})", "WARN")
+            except subprocess.TimeoutExpired:
+                last_error = "timeout"
+                self.log(f"Command health check timed out (attempt {attempt + 1}/{retries}): {command}", "WARN")
+            except Exception as e:
+                last_error = str(e)
+                self.log(f"Command health check failed (attempt {attempt + 1}/{retries}): {command} ({e})", "WARN")
+            
+            if attempt < retries - 1:
+                time.sleep(delay)
+        
+        self.log(f"Command health check failed after {retries} attempts: {command} ({last_error})", "WARN")
+        return False
 
-    def check_command_health(self, command, timeout=10):
-        try:
-            result = subprocess.run(
-                command,
-                shell=True,
-                timeout=timeout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            if result.returncode == 0:
-                return True
-            self.log(f"Command health check failed: {command} (exit code: {result.returncode})", "WARN")
-            return False
-        except subprocess.TimeoutExpired:
-            self.log(f"Command health check timed out: {command}", "WARN")
-            return False
-        except Exception as e:
-            self.log(f"Command health check failed: {command} ({e})", "WARN")
-            return False
-
-    def check_file_health(self, path, max_age=None, exists=True):
-        try:
-            file_path = Path(path)
-            if exists:
-                if not file_path.exists():
-                    self.log(f"File health check failed: {path} does not exist", "WARN")
-                    return False
-                if max_age is not None:
-                    mtime = file_path.stat().st_mtime
-                    age = time.time() - mtime
-                    if age > max_age:
-                        self.log(f"File health check failed: {path} is stale (age: {age:.0f}s, max: {max_age}s)", "WARN")
-                        return False
-                return True
-            else:
-                if file_path.exists():
-                    self.log(f"File health check failed: {path} should not exist", "WARN")
-                    return False
-                return True
-        except Exception as e:
-            self.log(f"File health check failed: {path} ({e})", "WARN")
-            return False
+    def check_file_health(self, path, max_age=None, exists=True, retries=3, delay=1):
+        last_error = None
+        for attempt in range(retries):
+            try:
+                file_path = Path(path)
+                if exists:
+                    if not file_path.exists():
+                        last_error = "file does not exist"
+                        self.log(f"File health check failed (attempt {attempt + 1}/{retries}): {path} does not exist", "WARN")
+                    else:
+                        if max_age is not None:
+                            mtime = file_path.stat().st_mtime
+                            age = time.time() - mtime
+                            if age > max_age:
+                                last_error = f"file is stale (age: {age:.0f}s, max: {max_age}s)"
+                                self.log(f"File health check failed (attempt {attempt + 1}/{retries}): {path} is stale (age: {age:.0f}s, max: {max_age}s)", "WARN")
+                            else:
+                                if attempt > 0:
+                                    self.log(f"File health check recovered: {path} after {attempt + 1} attempts", "INFO")
+                                return True
+                        else:
+                            if attempt > 0:
+                                self.log(f"File health check recovered: {path} after {attempt + 1} attempts", "INFO")
+                            return True
+                else:
+                    if file_path.exists():
+                        last_error = "file should not exist"
+                        self.log(f"File health check failed (attempt {attempt + 1}/{retries}): {path} should not exist", "WARN")
+                    else:
+                        if attempt > 0:
+                            self.log(f"File health check recovered: {path} after {attempt + 1} attempts", "INFO")
+                        return True
+            except Exception as e:
+                last_error = str(e)
+                self.log(f"File health check failed (attempt {attempt + 1}/{retries}): {path} ({e})", "WARN")
+            
+            if attempt < retries - 1:
+                time.sleep(delay)
+        
+        self.log(f"File health check failed after {retries} attempts: {path} ({last_error})", "WARN")
+        return False
 
     def run_custom_health_checks(self, name, checks):
         if not checks:
             return True
         for check in checks:
             check_type = check.get("type")
+            retries = check.get("retries", 3)
+            delay = check.get("retry_delay", 1)
+            
             if check_type == "http":
                 url = check.get("url")
                 if not url:
@@ -154,7 +197,7 @@ class ProcessGuard:
                     return False
                 timeout = check.get("timeout", 5)
                 expected_status = check.get("expected_status", 200)
-                if not self.check_http_health(url, timeout, expected_status):
+                if not self.check_http_health(url, timeout, expected_status, retries, delay):
                     return False
             elif check_type == "command":
                 command = check.get("command")
@@ -162,7 +205,7 @@ class ProcessGuard:
                     self.log(f"Command health check missing 'command' for {name}", "ERROR")
                     return False
                 timeout = check.get("timeout", 10)
-                if not self.check_command_health(command, timeout):
+                if not self.check_command_health(command, timeout, retries, delay):
                     return False
             elif check_type == "file":
                 path = check.get("path")
@@ -171,7 +214,7 @@ class ProcessGuard:
                     return False
                 max_age = check.get("max_age")
                 file_exists = check.get("exists", True)
-                if not self.check_file_health(path, max_age, file_exists):
+                if not self.check_file_health(path, max_age, file_exists, retries, delay):
                     return False
             else:
                 self.log(f"Unknown health check type '{check_type}' for {name}", "WARN")
